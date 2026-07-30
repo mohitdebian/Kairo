@@ -1,27 +1,37 @@
-import { app, shell, BrowserWindow, ipcMain, WebContentsView } from 'electron'
+import {
+  app,
+  shell,
+  BrowserWindow,
+  ipcMain,
+  WebContentsView,
+  clipboard
+} from 'electron'
 import { join } from 'path'
 import { electronApp, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
 
-// Fix for Linux sandbox issue during development
+// Fix for Linux sandbox issue during development and production
 if (process.platform === 'linux') {
   app.commandLine.appendSwitch('no-sandbox')
-  app.commandLine.appendSwitch('disable-gpu-memory-buffer-video-frames') // Hide harmless SharedImageBackingFactory GPU warnings
+  app.commandLine.appendSwitch('disable-setuid-sandbox')
+  app.commandLine.appendSwitch('disable-gpu-memory-buffer-video-frames')
+  // Force software rendering to prevent compositor color bleeding
+  app.disableHardwareAcceleration()
 }
 
 // --- Extreme RAM Optimization (Target: < 200MB) ---
 // Disable Site Isolation (saves ~20-30% RAM per tab by allowing cross-site iframes in the same process)
 app.commandLine.appendSwitch('disable-site-isolation-trials')
-// Force Chromium into low-memory mode (disables some visual fluff and optimizes V8 GC for tight memory)
-app.commandLine.appendSwitch('enable-low-end-device-mode')
+// Provide a stable software WebGL fallback to prevent GPU stalls and ReadPixels errors
+app.commandLine.appendSwitch('enable-unsafe-swiftshader')
 // Limit the number of background renderer processes to force process-sharing between tabs
-app.commandLine.appendSwitch('renderer-process-limit', '2')
-
+app.commandLine.appendSwitch('enable-features', 'SmoothScrolling,OverlayScrollbar,TouchpadOverscrollHistoryNavigation,OverscrollHistoryNavigation')
 
 // Remove the manual Client Hint disable so Google sees valid native modern browser hints.
 
-let mainWindow: BrowserWindow
+  let mainWindow: BrowserWindow
 const tabViews = new Map<string, WebContentsView>()
+let findView: WebContentsView
 
 function notifyWebContentsResize(view: WebContentsView): void {
   if (view.webContents.isDestroyed()) return
@@ -48,16 +58,18 @@ function createWindow(): void {
     title: 'Kairo',
     width: 1200,
     height: 800,
-    show: false,
+    show: true,
     autoHideMenuBar: true,
     frame: false,
-    transparent: true,
-    backgroundColor: '#00000000',
+    transparent: false,
+    backgroundColor: '#000000', // Pure black to prevent any color bleed
     ...(process.platform === 'linux' ? { icon } : {}),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       sandbox: false,
-      webviewTag: true
+      webviewTag: true,
+      offscreen: false, // Ensure on-screen rendering
+      backgroundThrottling: false
     }
   })
 
@@ -77,7 +89,7 @@ function createWindow(): void {
       '*://*.amazon-adsystem.com/*'
     ]
   }
-  
+
   const { session } = require('electron')
   session.defaultSession.webRequest.onBeforeRequest(filter, (_details, callback) => {
     callback({ cancel: true })
@@ -93,14 +105,162 @@ function createWindow(): void {
   })
 
   // Clear the cache periodically (every 24 hours) to keep it fresh
-  setInterval(async () => {
-    try {
-      await session.defaultSession.clearCache()
-      console.log('Periodic cache clearing completed.')
-    } catch (e) {
-      console.error('Failed to clear cache:', e)
+  setInterval(
+    async () => {
+      try {
+        await session.defaultSession.clearCache()
+        console.log('Periodic cache clearing completed.')
+      } catch (e) {
+        console.error('Failed to clear cache:', e)
+      }
+    },
+    24 * 60 * 60 * 1000
+  )
+
+  // Handle Downloads
+  session.defaultSession.on('will-download', (_event, item, _webContents) => {
+    // We send events to the main Window (UI layer)
+    const id = Date.now().toString()
+    
+    mainWindow.webContents.send('download-started', {
+      id,
+      url: item.getURL(),
+      filename: item.getFilename(),
+      totalBytes: item.getTotalBytes()
+    })
+
+    item.on('updated', (_e, state) => {
+      if (state === 'interrupted') {
+        mainWindow.webContents.send('download-complete', { id, state: 'interrupted' })
+      } else if (state === 'progressing') {
+        if (item.isPaused()) return
+        mainWindow.webContents.send('download-progress', {
+          id,
+          receivedBytes: item.getReceivedBytes(),
+          totalBytes: item.getTotalBytes()
+        })
+      }
+    })
+
+    item.once('done', (_e, state) => {
+      mainWindow.webContents.send('download-complete', { id, state })
+    })
+  })
+
+  // Initialize Find in Page native overlay
+  findView = new WebContentsView({
+    webPreferences: {
+      nodeIntegration: true,
+      contextIsolation: false
     }
-  }, 24 * 60 * 60 * 1000)
+  })
+  findView.setBackgroundColor('#00000000') // Transparent
+  
+  const findHtml = `
+<!DOCTYPE html>
+<html>
+<head>
+  <style>
+    body { margin: 0; padding: 10px; background: transparent; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; overflow: hidden; }
+    .container { background: #1f1f23; border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; display: flex; align-items: center; padding: 0 12px; height: 40px; gap: 8px; box-shadow: 0 10px 25px rgba(0,0,0,0.5); }
+    input { flex: 1; background: transparent; border: none; color: white; outline: none; font-size: 13px; min-width: 0; }
+    input::placeholder { color: rgba(255,255,255,0.3); }
+    .matches { font-size: 12px; color: rgba(255,255,255,0.5); font-family: monospace; white-space: nowrap; min-width: 30px; text-align: right; }
+    .divider { width: 1px; height: 20px; background: rgba(255,255,255,0.1); margin: 0 4px; }
+    button { background: transparent; border: none; color: rgba(255,255,255,0.6); cursor: pointer; width: 24px; height: 24px; border-radius: 4px; display: flex; align-items: center; justify-content: center; }
+    button:hover { background: rgba(255,255,255,0.1); color: white; }
+    button.close:hover { background: rgba(239,68,68,0.2); color: #f87171; }
+    svg { width: 14px; height: 14px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:rgba(255,255,255,0.4)"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+    <input type="text" id="search" placeholder="Find in page" />
+    <span class="matches" id="match">0/0</span>
+    <div class="divider"></div>
+    <button id="prev" title="Previous (Shift+Enter)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"></polyline></svg></button>
+    <button id="next" title="Next (Enter)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"></polyline></svg></button>
+    <button id="close" class="close" title="Close (Esc)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg></button>
+  </div>
+  <script>
+    const { ipcRenderer } = require('electron')
+    const input = document.getElementById('search')
+    const match = document.getElementById('match')
+    
+    let activeTabId = null;
+
+    ipcRenderer.on('focus-find', (e, tabId) => {
+      activeTabId = tabId;
+      input.focus();
+      input.select();
+    });
+
+    ipcRenderer.on('found-in-page-result', (e, result) => {
+      if (result.matches > 0) {
+        match.textContent = \`\${result.activeMatchOrdinal}/\${result.matches}\`
+      } else {
+        match.textContent = '0/0'
+      }
+    });
+
+    function doSearch(forward = true) {
+      const text = input.value;
+      if (!text) {
+        match.textContent = '0/0';
+        ipcRenderer.send('stop-find-in-page', activeTabId, 'clearSelection');
+        return;
+      }
+      ipcRenderer.send('find-in-page', activeTabId, text, { forward, findNext: true });
+    }
+
+    input.addEventListener('input', () => doSearch(true));
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') doSearch(!e.shiftKey);
+      if (e.key === 'Escape') ipcRenderer.send('close-find');
+    });
+
+    document.getElementById('prev').addEventListener('click', () => doSearch(false));
+    document.getElementById('next').addEventListener('click', () => doSearch(true));
+    document.getElementById('close').addEventListener('click', () => ipcRenderer.send('close-find'));
+    
+    // Close when clicking outside (losing focus)
+    window.addEventListener('blur', () => {
+      ipcRenderer.send('close-find');
+    });
+  </script>
+</body>
+</html>
+  `
+  findView.webContents.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(findHtml)}`)
+
+  ipcMain.on('toggle-native-find', (_event, tabId: string, isOpen: boolean) => {
+    if (isOpen) {
+      if (!mainWindow.contentView.children.includes(findView)) {
+        mainWindow.contentView.addChildView(findView)
+      }
+      const bounds = mainWindow.getContentBounds()
+      findView.setBounds({ x: bounds.width - 380, y: 10, width: 360, height: 60 })
+      findView.webContents.focus()
+      findView.webContents.send('focus-find', tabId)
+    } else {
+      if (mainWindow.contentView.children.includes(findView)) {
+        mainWindow.contentView.removeChildView(findView)
+      }
+      const view = tabViews.get(tabId)
+      if (view) {
+        view.webContents.stopFindInPage('clearSelection')
+      }
+    }
+  })
+
+  ipcMain.on('close-find', () => {
+    mainWindow.webContents.send('shortcut-find-in-page-close')
+  })
+
+  findView.webContents.on('blur', () => {
+    mainWindow.webContents.send('shortcut-find-in-page-close')
+  })
 
   // Set the window to ignore menu bar for cleaner UI
   mainWindow.setMenuBarVisibility(false)
@@ -114,13 +274,22 @@ function createWindow(): void {
     return { action: 'deny' }
   })
 
+  mainWindow.webContents.on('context-menu', (_, params) => {
+    mainWindow.webContents.send('show-web-context-menu', {
+      ...params,
+      tabId: 'dashboard',
+      x: params.x,
+      y: params.y
+    })
+  })
+
   // Global Fullscreen Listeners
   mainWindow.on('enter-full-screen', () => {
     // Intentionally do NOT send window-fullscreen-state true here.
     // If the user presses F11, they want the whole browser (with sidebar) in fullscreen.
     // We only send true during 'enter-html-full-screen' (e.g. YouTube video).
   })
-  
+
   mainWindow.on('leave-full-screen', () => {
     mainWindow.webContents.send('window-fullscreen-state', false)
     requestTabBoundsSync()
@@ -169,6 +338,10 @@ function createWindow(): void {
           mainWindow.webContents.send('shortcut-new-tab')
           event.preventDefault()
         }
+        if (input.key.toLowerCase() === 'f') {
+          mainWindow.webContents.send('shortcut-find-in-page')
+          event.preventDefault()
+        }
         if (input.key.toLowerCase() === 'r') {
           mainWindow.webContents.send('shortcut-reload')
           event.preventDefault()
@@ -192,17 +365,17 @@ function createWindow(): void {
             overrideBrowserWindowOptions: {
               autoHideMenuBar: true,
               backgroundColor: '#09090b',
-              titleBarStyle: 'hiddenInset',
+              titleBarStyle: 'hiddenInset'
             }
           }
         }
-        
+
         // Shift+Click (new-window disposition) -> Open in split view
         if (details.disposition === 'new-window') {
           mainWindow.webContents.send('open-in-split', details.url)
           return { action: 'deny' }
         }
-        
+
         // Otherwise, it's a standard link meant for a new tab (disposition: foreground-tab or background-tab)
         mainWindow.webContents.send('open-in-new-tab', details.url)
         return { action: 'deny' }
@@ -220,7 +393,7 @@ function createWindow(): void {
               break
             }
           }
-          
+
           // Wait, for <webview> tags, getBounds() doesn't exist on contents.
           // But Kairo doesn't use <webview> anyway, so this block is mostly fallback.
           win.webContents.send('show-web-context-menu', {
@@ -263,26 +436,84 @@ function createWindow(): void {
 // We dynamically strip Electron and app identifiers from the default Chrome user agent
 // after the app is ready to ensure flawless Google Login and 2FA.
 
+import { initDatabase } from './db/database'
+import { HistoryManager } from './services/HistoryManager'
+import { OmniboxSearchEngine } from './services/OmniboxSearchEngine'
+
 app.commandLine.appendSwitch('disk-cache-size', '524288000') // 500MB cache
 
 app.whenReady().then(() => {
+  // Initialize SQLite Database
+  try {
+    initDatabase()
+  } catch (err) {
+    console.error('Failed to initialize SQLite Database:', err)
+  }
+
+  // Omnibox IPC Handlers
+  ipcMain.handle('omnibox-search', (_, query: string, activeTabs: any[], bookmarks: any[]) => {
+    return OmniboxSearchEngine.search(query, activeTabs, bookmarks)
+  })
+
+  ipcMain.on('omnibox-visit', (_, url: string) => {
+    HistoryManager.incrementTypedCount(url)
+  })
+
+  ipcMain.handle('get-recent-history', (_, limit?: number) => {
+    return HistoryManager.getRecentHistory(limit)
+  })
+
+  ipcMain.on('clear-history', () => {
+    HistoryManager.clearHistory()
+  })
+
+  ipcMain.on('delete-history-entry', (_, url: string) => {
+    HistoryManager.deleteVisit(url)
+  })
+
+  ipcMain.on('tab-go-back', (_, tabId: string) => {
+    const view = tabViews.get(tabId)
+    if (view && view.webContents.canGoBack()) {
+      view.webContents.goBack()
+    }
+  })
+
+  ipcMain.on('tab-go-forward', (_, tabId: string) => {
+    const view = tabViews.get(tabId)
+    if (view && view.webContents.canGoForward()) {
+      view.webContents.goForward()
+    }
+  })
+
+  ipcMain.on('tab-reload', (_, tabId: string) => {
+    const view = tabViews.get(tabId)
+    if (view) {
+      view.webContents.reload()
+    }
+  })
   // Fix Google Login by stripping Electron/kairo branding natively, but keeping the exact matching Chromium version
   // This allows the native sec-ch-ua headers to pass Google's anti-bot checks perfectly!
   const defaultSession = require('electron').session.defaultSession
   const nativeUA = defaultSession.getUserAgent()
   // Clean the UA but ensure it explicitly matches a standard Chrome format
-  const cleanUA = nativeUA.replace(/Electron\/[\d\.]+ /g, '').replace(/kairo\/[\d\.]+ /g, '').trim()
-  
+  const cleanUA = nativeUA
+    .replace(/Electron\/[\d\.]+ /g, '')
+    .replace(/kairo\/[\d\.]+ /g, '')
+    .trim()
+
+  app.userAgentFallback = cleanUA
+
   // Global User-Agent and Client Hints Spoofing
   // This attempts to defeat Google's embedded browser detection globally,
   // so the user might actually be able to log in natively without the popup.
   defaultSession.webRequest.onBeforeSendHeaders((details: any, callback: any) => {
     details.requestHeaders['User-Agent'] = cleanUA
     // Spoof Chromium Client Hints to hide Electron
-    details.requestHeaders['sec-ch-ua'] = '"Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120"'
+    details.requestHeaders['sec-ch-ua'] =
+      '"Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120"'
     details.requestHeaders['sec-ch-ua-mobile'] = '?0'
     details.requestHeaders['sec-ch-ua-platform'] = '"Windows"'
-    
+
     callback({ cancel: false, requestHeaders: details.requestHeaders })
   })
 
@@ -296,7 +527,10 @@ app.whenReady().then(() => {
 
       let chromePath = ''
       try {
-        chromePath = child_process.execSync('which google-chrome-stable || which google-chrome || which chromium').toString().trim()
+        chromePath = child_process
+          .execSync('which google-chrome-stable || which google-chrome || which chromium')
+          .toString()
+          .trim()
       } catch (e) {
         throw new Error('Could not find Google Chrome installed on your system.')
       }
@@ -326,41 +560,41 @@ app.whenReady().then(() => {
 
       const pages = await browser.pages()
       const page = pages.length > 0 ? pages[0] : await browser.newPage()
-      
+
       if (page.url() !== 'https://accounts.google.com/') {
         await page.goto('https://accounts.google.com')
       }
 
       return new Promise((resolve) => {
-        let isResolved = false;
-        let lastKnownCookies: any[] = [];
+        let isResolved = false
+        let lastKnownCookies: any[] = []
 
         // Watch for manual closure
         browser.on('disconnected', async () => {
           if (!isResolved) {
-            isResolved = true;
-            clearInterval(checkInterval);
-            
-            console.log('Browser closed. Injecting final cookies into Kairo...');
-            
+            isResolved = true
+            clearInterval(checkInterval)
+
+            console.log('Browser closed. Injecting final cookies into Kairo...')
+
             // Wipe existing Google cookies in Kairo to prevent conflicts with old sessions
             try {
-              const kairoCookies = await defaultSession.cookies.get({});
+              const kairoCookies = await defaultSession.cookies.get({})
               for (const c of kairoCookies) {
                 if (c.domain.includes('google.com') || c.domain.includes('youtube.com')) {
-                   const cUrl = `http${c.secure ? 's' : ''}://${c.domain.startsWith('.') ? c.domain.substring(1) : c.domain}${c.path}`;
-                   await defaultSession.cookies.remove(cUrl, c.name).catch(()=>{});
+                  const cUrl = `http${c.secure ? 's' : ''}://${c.domain.startsWith('.') ? c.domain.substring(1) : c.domain}${c.path}`
+                  await defaultSession.cookies.remove(cUrl, c.name).catch(() => {})
                 }
               }
             } catch (e) {
-              console.error('Error clearing old cookies:', e);
+              console.error('Error clearing old cookies:', e)
             }
 
             // Inject the final perfectly-synced multi-account cookies
-            let injectedCount = 0;
+            let injectedCount = 0
             for (const cookie of lastKnownCookies) {
               const url = `http${cookie.secure ? 's' : ''}://${cookie.domain.startsWith('.') ? cookie.domain.substring(1) : cookie.domain}${cookie.path}`
-              
+
               let sameSite: 'unspecified' | 'no_restriction' | 'lax' | 'strict' = 'unspecified'
               if (cookie.sameSite === 'None') sameSite = 'no_restriction'
               else if (cookie.sameSite === 'Strict') sameSite = 'strict'
@@ -380,12 +614,12 @@ app.whenReady().then(() => {
                 if (cookie.domain.startsWith('.')) {
                   cookieDetails.domain = cookie.domain
                 }
-                
+
                 await defaultSession.cookies.set(cookieDetails)
-                injectedCount++;
+                injectedCount++
               } catch (e) {}
             }
-            
+
             console.log(`Successfully injected ${injectedCount} final cookies!`)
             resolve({ success: true, count: injectedCount })
           }
@@ -394,13 +628,13 @@ app.whenReady().then(() => {
         const checkInterval = setInterval(async () => {
           try {
             const pages = await browser.pages()
-            if (pages.length === 0) return;
+            if (pages.length === 0) return
             const currentPage = pages[0]
-            
-            const client = await currentPage.target().createCDPSession();
-            const { cookies: allCookies } = await client.send('Network.getAllCookies');
-            lastKnownCookies = allCookies;
-          } catch (e) { }
+
+            const client = await currentPage.target().createCDPSession()
+            const { cookies: allCookies } = await client.send('Network.getAllCookies')
+            lastKnownCookies = allCookies
+          } catch (e) {}
         }, 1000)
       })
     } catch (err: any) {
@@ -423,12 +657,10 @@ app.whenReady().then(() => {
     })
   })
 
-
-
   ipcMain.on('clear-cache', async () => {
     const session = require('electron').session.defaultSession
     await session.clearCache()
-    // Only clear memory/disk caches. Do not clear cookies or indexdb, 
+    // Only clear memory/disk caches. Do not clear cookies or indexdb,
     // as that would forcibly log the user out of all websites.
     await session.clearStorageData({ storages: ['caches'] })
   })
@@ -441,22 +673,25 @@ app.whenReady().then(() => {
         origin,
         storages: ['serviceworkers', 'indexdb', 'localstorage', 'cookies', 'caches']
       })
-      
-      let urlObj;
-      try { urlObj = new URL(origin) } catch(e) {}
-      
+
+      let urlObj
+      try {
+        urlObj = new URL(origin)
+      } catch (e) {}
+
       if (urlObj) {
         const hostname = urlObj.hostname
         const baseDomain = hostname.startsWith('www.') ? hostname.substring(4) : hostname
-        
+
         const allCookies = await session.cookies.get({})
         for (const cookie of allCookies) {
           if (cookie.domain.includes(baseDomain)) {
-            const cookieUrl = 'http' + (cookie.secure ? 's' : '') + '://' + cookie.domain + cookie.path
+            const cookieUrl =
+              'http' + (cookie.secure ? 's' : '') + '://' + cookie.domain + cookie.path
             await session.cookies.remove(cookieUrl, cookie.name)
           }
         }
-        
+
         await session.clearStorageData({
           origin: `https://${baseDomain}`,
           storages: ['serviceworkers', 'indexdb', 'localstorage', 'caches']
@@ -470,7 +705,7 @@ app.whenReady().then(() => {
 
   // --- WebContentsView Manager ---
   // IPC setup for Browser UI
-  
+
   ipcMain.handle('get-fullscreen-state', () => {
     const wins = BrowserWindow.getAllWindows()
     if (wins.length > 0) {
@@ -478,62 +713,76 @@ app.whenReady().then(() => {
     }
     return false
   })
-  
-
 
   ipcMain.on('context-menu-action', (_, action: string, tabId: string, params: any) => {
-    const view = tabViews.get(tabId)
-    if (!view) return
+    let targetContents: Electron.WebContents | undefined
+    if (tabId === 'dashboard' && mainWindow) {
+      targetContents = mainWindow.webContents
+    } else {
+      const view = tabViews.get(tabId)
+      targetContents = view?.webContents
+    }
+    if (!targetContents) return
     const { clipboard } = require('electron')
-    
+
     switch (action) {
       // --- LINK ACTIONS ---
       case 'open-link':
-        view.webContents.loadURL(params.linkURL)
+        targetContents.loadURL(params.linkURL)
         break
       case 'open-link-new-tab':
       case 'open-link-bg-tab':
       case 'open-link-new-window':
-        BrowserWindow.getAllWindows()[0]?.webContents.send('open-in-new-tab', params.linkURL)
+        mainWindow?.webContents.send('open-in-new-tab', params.linkURL)
+        break
+      case 'open-link-new-space':
+        mainWindow?.webContents.send('open-in-space', { url: params.linkURL, spaceId: 'new' })
         break
       case 'open-link-in-space':
-        BrowserWindow.getAllWindows()[0]?.webContents.send('open-in-space', { url: params.linkURL, spaceId: params.spaceId })
+        mainWindow?.webContents.send('open-in-space', {
+          url: params.linkURL,
+          spaceId: params.spaceId
+        })
         break
       case 'copy-link':
         clipboard.writeText(params.linkURL)
         break
-      case 'copy-link-text': {
-        const linkText = params.linkText?.trim()
-        clipboard.writeText(linkText && linkText.length > 0 ? linkText : params.linkURL)
+      case 'copy-link-text':
+        {
+          const linkText = params.linkText?.trim()
+          clipboard.writeText(linkText && linkText.length > 0 ? linkText : params.linkURL)
+        }
         break
-      }
       case 'bookmark-link':
-        BrowserWindow.getAllWindows()[0]?.webContents.send('bookmark-url', params.linkURL)
+        mainWindow?.webContents.send('bookmark-url', params.linkURL)
         break
       case 'save-link':
-        view.webContents.downloadURL(params.linkURL)
+        targetContents.downloadURL(params.linkURL)
         break
 
       // --- IMAGE ACTIONS ---
       case 'open-image-new-tab':
-        BrowserWindow.getAllWindows()[0]?.webContents.send('open-in-new-tab', params.srcURL)
+        mainWindow?.webContents.send('open-in-new-tab', params.srcURL)
         break
       case 'copy-image-address':
         clipboard.writeText(params.srcURL)
         break
       case 'copy-image':
-        view.webContents.copyImageAt(params.x, params.y)
+        targetContents.copyImageAt(params.x, params.y)
         break
       case 'save-image':
-        view.webContents.downloadURL(params.srcURL)
+        targetContents.downloadURL(params.srcURL)
         break
       case 'search-image':
-        BrowserWindow.getAllWindows()[0]?.webContents.send('open-in-new-tab', `https://lens.google.com/uploadbyurl?url=${encodeURIComponent(params.srcURL)}`)
+        mainWindow?.webContents.send(
+          'open-in-new-tab',
+          `https://lens.google.com/uploadbyurl?url=${encodeURIComponent(params.srcURL)}`
+        )
         break
 
       // --- VIDEO ACTIONS ---
       case 'video-play-pause':
-        view.webContents.executeJavaScript(`
+        targetContents.executeJavaScript(`
           (function() {
             let el = document.elementFromPoint(${params.x}, ${params.y});
             if (el && el.closest) {
@@ -546,7 +795,7 @@ app.whenReady().then(() => {
         `)
         break
       case 'video-mute':
-        view.webContents.executeJavaScript(`
+        targetContents.executeJavaScript(`
           (function() {
             let el = document.elementFromPoint(${params.x}, ${params.y});
             if (el && el.closest) {
@@ -557,7 +806,7 @@ app.whenReady().then(() => {
         `)
         break
       case 'video-loop':
-        view.webContents.executeJavaScript(`
+        targetContents.executeJavaScript(`
           (function() {
             let el = document.elementFromPoint(${params.x}, ${params.y});
             if (el && el.closest) {
@@ -568,7 +817,7 @@ app.whenReady().then(() => {
         `)
         break
       case 'video-pip':
-        view.webContents.executeJavaScript(`
+        targetContents.executeJavaScript(`
           (function() {
             let el = document.elementFromPoint(${params.x}, ${params.y});
             if (el && el.closest) {
@@ -585,21 +834,30 @@ app.whenReady().then(() => {
         clipboard.writeText(params.srcURL)
         break
       case 'save-video':
-        view.webContents.downloadURL(params.srcURL)
+        targetContents.downloadURL(params.srcURL)
         break
       case 'open-video-new-tab':
-        BrowserWindow.getAllWindows()[0]?.webContents.send('open-in-new-tab', params.srcURL)
+        mainWindow?.webContents.send('open-in-new-tab', params.srcURL)
         break
 
       // --- TEXT ACTIONS ---
       case 'copy-text':
-        view.webContents.copy()
+        targetContents.copy()
         break
       case 'cut-text':
-        view.webContents.cut()
+        targetContents.cut()
         break
       case 'paste-text':
-        view.webContents.paste()
+        targetContents.paste()
+        break
+      case 'select-all':
+        targetContents.selectAll()
+        break
+      case 'undo':
+        targetContents.undo()
+        break
+      case 'redo':
+        targetContents.redo()
         break
       case 'undo':
         view.webContents.undo()
@@ -611,66 +869,85 @@ app.whenReady().then(() => {
         view.webContents.selectAll()
         break
       case 'search-web':
-        BrowserWindow.getAllWindows()[0]?.webContents.send('open-in-new-tab', `https://google.com/search?q=${encodeURIComponent(params.selectionText)}`)
+        mainWindow?.webContents.send(
+          'open-in-new-tab',
+          `https://google.com/search?q=${encodeURIComponent(params.selectionText)}`
+        )
         break
       case 'ask-ai':
-        BrowserWindow.getAllWindows()[0]?.webContents.send('open-in-new-tab', `https://chatgpt.com/?q=${encodeURIComponent(params.selectionText)}`)
+        mainWindow?.webContents.send(
+          'open-in-new-tab',
+          `https://chatgpt.com/?q=${encodeURIComponent(params.selectionText)}`
+        )
         break
       case 'translate-text':
-        BrowserWindow.getAllWindows()[0]?.webContents.send('open-in-new-tab', `https://translate.google.com/?text=${encodeURIComponent(params.selectionText)}`)
+        mainWindow?.webContents.send(
+          'open-in-new-tab',
+          `https://translate.google.com/?text=${encodeURIComponent(params.selectionText)}`
+        )
         break
       case 'open-text-new-tab':
         // Try to treat selection as URL if it matches, else search
         const isUrl = /^https?:\/\//i.test(params.selectionText)
-        BrowserWindow.getAllWindows()[0]?.webContents.send('open-in-new-tab', isUrl ? params.selectionText : `https://google.com/search?q=${encodeURIComponent(params.selectionText)}`)
+        mainWindow?.webContents.send(
+          'open-in-new-tab',
+          isUrl
+            ? params.selectionText
+            : `https://google.com/search?q=${encodeURIComponent(params.selectionText)}`
+        )
         break
       case 'save-to-notes':
-        BrowserWindow.getAllWindows()[0]?.webContents.send('save-to-notes', params.selectionText)
+        mainWindow?.webContents.send('save-to-notes', params.selectionText)
         break
 
       // --- PAGE ACTIONS ---
       case 'back':
-        if (view.webContents.canGoBack()) view.webContents.goBack()
+        if (targetContents.canGoBack()) targetContents.goBack()
         break
       case 'forward':
-        if (view.webContents.canGoForward()) view.webContents.goForward()
+        if (targetContents.canGoForward()) targetContents.goForward()
         break
       case 'reload':
-        view.webContents.reload()
+        targetContents.reload()
         break
       case 'duplicate-tab':
-        BrowserWindow.getAllWindows()[0]?.webContents.send('open-in-new-tab', params.pageURL)
+        mainWindow?.webContents.send('open-in-new-tab', params.pageURL)
         break
       case 'bookmark-page':
-        BrowserWindow.getAllWindows()[0]?.webContents.send('bookmark-url', params.pageURL)
+        mainWindow?.webContents.send('bookmark-url', params.pageURL)
         break
       case 'copy-page-url':
         clipboard.writeText(params.pageURL)
         break
       case 'save-page':
-        view.webContents.downloadURL(params.pageURL)
+        targetContents.downloadURL(params.pageURL)
         break
       case 'add-page-to-folder':
-        BrowserWindow.getAllWindows()[0]?.webContents.send('add-tab-to-folder', { url: params.pageURL, folderId: params.folderId })
+        mainWindow?.webContents.send('add-tab-to-folder', {
+          url: params.pageURL,
+          folderId: params.folderId
+        })
         break
       case 'view-source':
-        BrowserWindow.getAllWindows()[0]?.webContents.send('open-in-new-tab', `view-source:${params.pageURL}`)
+        mainWindow?.webContents.send('open-in-new-tab', `view-source:${params.pageURL}`)
         break
       case 'dev-tools':
-        if (view.webContents.isDevToolsOpened()) {
-          view.webContents.closeDevTools()
+        if (targetContents.isDevToolsOpened()) {
+          targetContents.closeDevTools()
         } else {
-          view.webContents.openDevTools({ mode: 'right' })
+          targetContents.openDevTools({ mode: 'right' })
         }
         break
       case 'inspect':
-        view.webContents.inspectElement(params.x, params.y)
+        targetContents.inspectElement(params.x, params.y)
         break
     }
   })
-  
+
   ipcMain.on('create-tab-view', (event, tabId: string, url: string) => {
-    if (tabViews.has(tabId)) return;
+    if (tabViews.has(tabId)) return
+
+    const { session } = require('electron')
     const view = new WebContentsView({
       webPreferences: {
         sandbox: true,
@@ -679,40 +956,99 @@ app.whenReady().then(() => {
         backgroundThrottling: true,
         enableWebSQL: false,
         spellcheck: false,
-        navigateOnDragDrop: false
+        navigateOnDragDrop: false,
+        partition: 'persist:main', // Use persistent session partition
+        session: session.defaultSession, // Explicitly use the default session
+        offscreen: false
       }
     })
+
+    // Set background color to prevent transparency bleeding - use white to make it obvious if visible
+    view.setBackgroundColor('#ffffff')
+
     view.webContents.userAgent = app.userAgentFallback
     view.webContents.setMaxListeners(30) // Suppress false-positive max-listeners warning from Electron internals
-    
+
+    view.webContents.on('found-in-page', (_e, result) => {
+      if (findView && !findView.webContents.isDestroyed()) {
+        findView.webContents.send('found-in-page-result', result)
+      }
+    })
+
     view.webContents.on('did-navigate', (_e, navUrl) => {
-      event.sender.send('tab-navigated', tabId, navUrl)
+      mainWindow.webContents.send('tab-navigated', tabId, navUrl)
     })
     view.webContents.on('did-navigate-in-page', (_e, navUrl) => {
-      event.sender.send('tab-navigated', tabId, navUrl)
+      mainWindow.webContents.send('tab-navigated', tabId, navUrl)
     })
     view.webContents.on('page-title-updated', (_e, title) => {
-      event.sender.send('tab-title-updated', tabId, title)
+      mainWindow.webContents.send('tab-title-updated', tabId, title)
     })
-    view.webContents.on('did-start-loading', () => {
-      event.sender.send('tab-loading', tabId, true)
+    view.webContents.on('did-start-navigation', (_e, _url, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace) {
+        mainWindow.webContents.send('tab-loading', tabId, true)
+      }
+    })
+    view.webContents.on('did-finish-load', () => {
+      mainWindow.webContents.send('tab-loading', tabId, false)
+    })
+    view.webContents.on('did-fail-load', () => {
+      mainWindow.webContents.send('tab-loading', tabId, false)
     })
     view.webContents.on('did-stop-loading', () => {
-      event.sender.send('tab-loading', tabId, false)
+      mainWindow.webContents.send('tab-loading', tabId, false)
+      HistoryManager.addVisit(view.webContents.getURL(), view.webContents.getTitle())
     })
     view.webContents.on('page-favicon-updated', (_e, favicons) => {
       if (favicons && favicons.length > 0) {
-        event.sender.send('tab-favicon-updated', tabId, favicons[0])
+        mainWindow.webContents.send('tab-favicon-updated', tabId, favicons[0])
+        HistoryManager.updateFavicon(view.webContents.getURL(), favicons[0])
       }
     })
     view.webContents.on('console-message', (_event, _level, message) => {
       const msg = message || ''
       if (msg.startsWith('KAIRO_MUSIC_STATE:')) {
-        event.sender.send('tab-music-state', tabId, msg.replace('KAIRO_MUSIC_STATE:', ''))
+        mainWindow.webContents.send('tab-music-state', tabId, msg.replace('KAIRO_MUSIC_STATE:', ''))
         return
       }
     })
-    
+
+    // Polyfill for Linux Touchpad Gestures
+    view.webContents.on('dom-ready', () => {
+      view.webContents.executeJavaScript(`
+        (function() {
+          if (window._kairoSwipeInitialized) return;
+          window._kairoSwipeInitialized = true;
+          
+          let totalDeltaX = 0;
+          let swipeTimer = null;
+
+          window.addEventListener('wheel', (e) => {
+            if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+              const isAtLeftEdge = window.scrollX === 0;
+              const isAtRightEdge = window.scrollX >= (document.documentElement.scrollWidth - window.innerWidth - 1);
+              
+              if ((e.deltaX < -5 && isAtLeftEdge) || (e.deltaX > 5 && isAtRightEdge)) {
+                totalDeltaX += e.deltaX;
+                
+                if (Math.abs(totalDeltaX) > 250) {
+                  if (totalDeltaX < 0) window.history.back();
+                  else window.history.forward();
+                  totalDeltaX = 0;
+                }
+              } else {
+                totalDeltaX = 0;
+              }
+            } else {
+              totalDeltaX = 0;
+            }
+            
+            if (swipeTimer) clearTimeout(swipeTimer);
+            swipeTimer = setTimeout(() => { totalDeltaX = 0; }, 300);
+          }, { passive: true });
+        })();
+      `).catch(() => {})
+    })
     view.webContents.on('before-input-event', (e, input) => {
       if (input.type === 'keyDown') {
         if (input.key === 'F11') {
@@ -721,11 +1057,15 @@ app.whenReady().then(() => {
         }
         if (input.control || input.meta) {
           if (input.key.toLowerCase() === 'k' || input.key.toLowerCase() === 'l') {
-            event.sender.send('shortcut-command-palette')
+            mainWindow.webContents.send('shortcut-command-palette')
             e.preventDefault()
           }
           if (input.key.toLowerCase() === 't') {
-            event.sender.send('shortcut-new-tab')
+            mainWindow.webContents.send('shortcut-new-tab')
+            e.preventDefault()
+          }
+          if (input.key.toLowerCase() === 'f') {
+            mainWindow.webContents.send('shortcut-find-in-page')
             e.preventDefault()
           }
           if (input.key.toLowerCase() === 'r') {
@@ -739,7 +1079,7 @@ app.whenReady().then(() => {
     view.webContents.on('context-menu', (contextEvent, params) => {
       contextEvent.preventDefault()
       const viewBounds = view.getBounds()
-      
+
       event.sender.send('show-web-context-menu', {
         ...params,
         tabId,
@@ -747,18 +1087,16 @@ app.whenReady().then(() => {
         menuY: viewBounds.y + params.y
       })
     })
-    
+
     view.webContents.on('enter-html-full-screen', () => {
-      const win = BrowserWindow.fromWebContents(event.sender)
-      if (win) win.setFullScreen(true)
+      if (mainWindow) mainWindow.setFullScreen(true)
       setTimeout(() => {
         if (!mainWindow.isDestroyed()) mainWindow.webContents.send('window-fullscreen-state', true)
       }, 100)
     })
 
     view.webContents.on('leave-html-full-screen', () => {
-      const win = BrowserWindow.fromWebContents(event.sender)
-      if (win) win.setFullScreen(false)
+      if (mainWindow) mainWindow.setFullScreen(false)
       const syncAfterExit = () => {
         if (mainWindow.isDestroyed()) return
         mainWindow.webContents.send('window-fullscreen-state', false)
@@ -769,7 +1107,7 @@ app.whenReady().then(() => {
       setTimeout(syncAfterExit, 150)
       setTimeout(syncAfterExit, 400)
     })
-    
+
     // Inject Scraper and Touchpad logic natively
     view.webContents.on('dom-ready', () => {
       view.webContents.insertCSS(`
@@ -778,7 +1116,7 @@ app.whenReady().then(() => {
         ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.1); border-radius: 10px; }
         ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.2); }
       `)
-      
+
       const currentUrl = view.webContents.getURL()
       if (currentUrl.includes('music.youtube.com') || currentUrl.includes('open.spotify.com')) {
         view.webContents.executeJavaScript(`
@@ -909,7 +1247,7 @@ app.whenReady().then(() => {
         `)
       }
     })
-    
+
     // Pass standard Window Open Handler config for Popups
     view.webContents.setWindowOpenHandler((details) => {
       if (details.features) {
@@ -918,29 +1256,28 @@ app.whenReady().then(() => {
           overrideBrowserWindowOptions: {
             autoHideMenuBar: true,
             backgroundColor: '#09090b',
-            titleBarStyle: 'hiddenInset',
+            titleBarStyle: 'hiddenInset'
           }
         }
       }
-      
+
       if (details.disposition === 'new-window') {
-        event.sender.send('open-in-split', details.url)
+        mainWindow.webContents.send('open-in-split', details.url)
         return { action: 'deny' }
       }
-      
-      event.sender.send('open-in-new-tab', details.url)
+
+      mainWindow.webContents.send('open-in-new-tab', details.url)
       return { action: 'deny' }
     })
-    
+
     view.webContents.loadURL(url)
     tabViews.set(tabId, view)
   })
 
-  ipcMain.on('destroy-tab-view', (event, tabId: string) => {
+  ipcMain.on('destroy-tab-view', (_event, tabId: string) => {
     const view = tabViews.get(tabId)
     if (view) {
-      const mainWindow = BrowserWindow.fromWebContents(event.sender)
-      if (mainWindow && mainWindow.contentView.children.includes(view)) {
+      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.contentView.children.includes(view)) {
         mainWindow.contentView.removeChildView(view)
       }
       tabViews.delete(tabId)
@@ -958,37 +1295,51 @@ app.whenReady().then(() => {
     }
   })
 
+  ipcMain.on('find-in-page', (_event, tabId: string, text: string, options?: any) => {
+    const view = tabViews.get(tabId)
+    if (view && text) {
+      view.webContents.findInPage(text, options)
+    }
+  })
+
+  ipcMain.on('stop-find-in-page', (_event, tabId: string, action: 'clearSelection' | 'keepSelection' | 'activateSelection') => {
+    const view = tabViews.get(tabId)
+    if (view) {
+      view.webContents.stopFindInPage(action)
+    }
+  })
+
   ipcMain.on(
     'update-tab-bounds',
-    (event, tabId: string, bounds: any, isVisible: boolean, notifyResize = false) => {
+    (_event, tabId: string, bounds: any, isVisible: boolean, notifyResize = false) => {
       const view = tabViews.get(tabId)
       if (view) {
-        const win = BrowserWindow.fromWebContents(event.sender)
-        if (win) {
+        if (mainWindow && !mainWindow.isDestroyed()) {
           if (isVisible && bounds.width > 0 && bounds.height > 0) {
-            if (!win.contentView.children.includes(view)) {
-              win.contentView.addChildView(view)
+            if (!mainWindow.contentView.children.includes(view)) {
+              mainWindow.contentView.addChildView(view)
             }
-            // Electron requires integer bounds
-            view.setBounds({
-              x: Math.round(bounds.x),
-              y: Math.round(bounds.y),
-              width: Math.round(bounds.width),
-              height: Math.round(bounds.height)
-            })
+            // Electron requires integer bounds - ensure they're valid
+            const validBounds = {
+              x: Math.max(0, Math.round(bounds.x)),
+              y: Math.max(0, Math.round(bounds.y)),
+              width: Math.max(1, Math.round(bounds.width)),
+              height: Math.max(1, Math.round(bounds.height))
+            }
+            view.setBounds(validBounds)
             if (notifyResize) {
               notifyWebContentsResize(view)
             }
           } else {
-            if (win.contentView.children.includes(view)) {
-              win.contentView.removeChildView(view)
+            if (mainWindow.contentView.children.includes(view)) {
+              mainWindow.contentView.removeChildView(view)
             }
           }
         }
       }
     }
   )
-  
+
   // Also hook into web-contents-created to ensure we cover all popups
   app.on('web-contents-created', (_, contents) => {
     if (contents.getType() === 'window' || contents.getType() === 'webview') {

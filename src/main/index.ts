@@ -859,15 +859,6 @@ app.whenReady().then(() => {
       case 'redo':
         targetContents.redo()
         break
-      case 'undo':
-        view.webContents.undo()
-        break
-      case 'redo':
-        view.webContents.redo()
-        break
-      case 'select-all':
-        view.webContents.selectAll()
-        break
       case 'search-web':
         mainWindow?.webContents.send(
           'open-in-new-tab',

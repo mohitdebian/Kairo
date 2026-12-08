@@ -4,8 +4,6 @@ import {
   BrowserWindow,
   ipcMain,
   WebContentsView,
-  Menu,
-  MenuItem,
   clipboard
 } from 'electron'
 import { join } from 'path'
@@ -384,7 +382,8 @@ function createWindow(): void {
       })
 
       // Native Webpage Context Menu
-      contents.on('context-menu', (_, params) => {
+      contents.on('context-menu', (contextEvent, params) => {
+        contextEvent.preventDefault()
         const win = BrowserWindow.getAllWindows()[0]
         if (win) {
           let currentTabId = ''
@@ -400,8 +399,8 @@ function createWindow(): void {
           win.webContents.send('show-web-context-menu', {
             ...params,
             tabId: currentTabId,
-            x: params.x,
-            y: params.y
+            menuX: params.x,
+            menuY: params.y
           })
         }
       })
@@ -749,7 +748,10 @@ app.whenReady().then(() => {
         clipboard.writeText(params.linkURL)
         break
       case 'copy-link-text':
-        clipboard.writeText(params.linkText)
+        {
+          const linkText = params.linkText?.trim()
+          clipboard.writeText(linkText && linkText.length > 0 ? linkText : params.linkURL)
+        }
         break
       case 'bookmark-link':
         mainWindow?.webContents.send('bookmark-url', params.linkURL)
@@ -783,7 +785,10 @@ app.whenReady().then(() => {
         targetContents.executeJavaScript(`
           (function() {
             let el = document.elementFromPoint(${params.x}, ${params.y});
-            if (el && el.tagName === 'VIDEO') {
+            if (el && el.closest) {
+              el = el.closest('video, audio');
+            }
+            if (el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO')) {
               if (el.paused) el.play(); else el.pause();
             }
           })();
@@ -793,7 +798,10 @@ app.whenReady().then(() => {
         targetContents.executeJavaScript(`
           (function() {
             let el = document.elementFromPoint(${params.x}, ${params.y});
-            if (el && el.tagName === 'VIDEO') { el.muted = !el.muted; }
+            if (el && el.closest) {
+              el = el.closest('video, audio');
+            }
+            if (el && (el.tagName === 'VIDEO' || el.tagName === 'AUDIO')) { el.muted = !el.muted; }
           })();
         `)
         break
@@ -801,6 +809,9 @@ app.whenReady().then(() => {
         targetContents.executeJavaScript(`
           (function() {
             let el = document.elementFromPoint(${params.x}, ${params.y});
+            if (el && el.closest) {
+              el = el.closest('video');
+            }
             if (el && el.tagName === 'VIDEO') { el.loop = !el.loop; }
           })();
         `)
@@ -809,6 +820,9 @@ app.whenReady().then(() => {
         targetContents.executeJavaScript(`
           (function() {
             let el = document.elementFromPoint(${params.x}, ${params.y});
+            if (el && el.closest) {
+              el = el.closest('video');
+            }
             if (el && el.tagName === 'VIDEO') {
               if (document.pictureInPictureElement) document.exitPictureInPicture();
               else el.requestPictureInPicture();
@@ -1053,176 +1067,16 @@ app.whenReady().then(() => {
       }
     })
 
-    view.webContents.on('context-menu', (_, params) => {
-      const menu = new Menu()
+    view.webContents.on('context-menu', (contextEvent, params) => {
+      contextEvent.preventDefault()
+      const viewBounds = view.getBounds()
 
-      // LINK OPTIONS
-      if (params.linkURL) {
-        menu.append(
-          new MenuItem({
-            label: 'Open Link in New Tab',
-            click: () => mainWindow.webContents.send('open-in-new-tab', params.linkURL)
-          })
-        )
-        menu.append(
-          new MenuItem({
-            label: 'Open Link in New Space',
-            click: () => mainWindow.webContents.send('open-in-space', { url: params.linkURL, spaceId: 'new' })
-          })
-        )
-        menu.append(new MenuItem({ type: 'separator' }))
-        menu.append(
-          new MenuItem({
-            label: 'Copy Link Address',
-            click: () => clipboard.writeText(params.linkURL)
-          })
-        )
-        menu.append(
-          new MenuItem({
-            label: 'Copy Link Text',
-            click: () => clipboard.writeText(params.linkText)
-          })
-        )
-        menu.append(new MenuItem({ type: 'separator' }))
-      }
-
-      // IMAGE OPTIONS
-      if (params.mediaType === 'image' || params.hasImageContents) {
-        menu.append(
-          new MenuItem({
-            label: 'Open Image in New Tab',
-            click: () => mainWindow.webContents.send('open-in-new-tab', params.srcURL)
-          })
-        )
-        menu.append(
-          new MenuItem({
-            label: 'Save Image As',
-            click: () => view.webContents.downloadURL(params.srcURL)
-          })
-        )
-        menu.append(
-          new MenuItem({
-            label: 'Copy Image Address',
-            click: () => clipboard.writeText(params.srcURL)
-          })
-        )
-        menu.append(new MenuItem({ type: 'separator' }))
-      }
-
-      // VIDEO OPTIONS
-      if (params.mediaType === 'video' || params.mediaType === 'audio') {
-        menu.append(
-          new MenuItem({
-            label: 'Play / Pause',
-            click: () =>
-              view.webContents.executeJavaScript(
-                'document.querySelector("video, audio")?.paused ? document.querySelector("video, audio").play() : document.querySelector("video, audio").pause()'
-              )
-          })
-        )
-        menu.append(
-          new MenuItem({
-            label: 'Mute',
-            click: () =>
-              view.webContents.executeJavaScript(
-                'document.querySelector("video, audio").muted = !document.querySelector("video, audio").muted'
-              )
-          })
-        )
-        menu.append(
-          new MenuItem({
-            label: 'Open in New Tab',
-            click: () => mainWindow.webContents.send('open-in-new-tab', params.srcURL)
-          })
-        )
-        menu.append(
-          new MenuItem({
-            label: 'Picture-in-Picture',
-            click: () =>
-              view.webContents.executeJavaScript(
-                'document.querySelector("video").requestPictureInPicture()'
-              )
-          })
-        )
-        menu.append(new MenuItem({ type: 'separator' }))
-      }
-
-      // SELECTION TEXT OPTIONS
-      if (params.selectionText && !params.isEditable) {
-        menu.append(new MenuItem({ label: 'Copy', role: 'copy' }))
-        menu.append(new MenuItem({ type: 'separator' }))
-        menu.append(
-          new MenuItem({
-            label: 'Search with Google',
-            click: () =>
-              mainWindow.webContents.send(
-                'open-in-new-tab',
-                `https://google.com/search?q=${encodeURIComponent(params.selectionText)}`
-              )
-          })
-        )
-        menu.append(new MenuItem({ type: 'separator' }))
-      }
-
-      // INPUT FIELD OPTIONS
-      if (params.isEditable) {
-        menu.append(new MenuItem({ label: 'Undo', role: 'undo' }))
-        menu.append(new MenuItem({ label: 'Redo', role: 'redo' }))
-        menu.append(new MenuItem({ type: 'separator' }))
-        menu.append(new MenuItem({ label: 'Cut', role: 'cut' }))
-        menu.append(new MenuItem({ label: 'Copy', role: 'copy' }))
-        menu.append(new MenuItem({ label: 'Paste', role: 'paste' }))
-        menu.append(new MenuItem({ type: 'separator' }))
-        menu.append(new MenuItem({ label: 'Select All', role: 'selectAll' }))
-        menu.append(new MenuItem({ type: 'separator' }))
-      }
-
-      // PAGE DEFAULTS (When clicking empty space or as fallback)
-      if (
-        menu.items.length === 0 ||
-        (menu.items.length > 0 &&
-          menu.items[menu.items.length - 1].type === 'separator' &&
-          menu.items.length === 1)
-      ) {
-        menu.append(
-          new MenuItem({
-            label: 'Back',
-            click: () => {
-              if (view.webContents.canGoBack()) view.webContents.goBack()
-            }
-          })
-        )
-        menu.append(
-          new MenuItem({
-            label: 'Forward',
-            click: () => {
-              if (view.webContents.canGoForward()) view.webContents.goForward()
-            }
-          })
-        )
-        menu.append(new MenuItem({ label: 'Reload', click: () => view.webContents.reload() }))
-        menu.append(new MenuItem({ type: 'separator' }))
-        menu.append(
-          new MenuItem({
-            label: 'View Page Source',
-            click: () => mainWindow.webContents.send('open-in-new-tab', `view-source:${params.pageURL}`)
-          })
-        )
-      }
-
-      // Clean trailing separators before adding final items
-      if (menu.items.length > 0 && menu.items[menu.items.length - 1].type !== 'separator') {
-        menu.append(new MenuItem({ type: 'separator' }))
-      }
-
-      menu.append(
-        new MenuItem({
-          label: 'Inspect Element',
-          click: () => view.webContents.inspectElement(params.x, params.y)
-        })
-      )
-
-      menu.popup({ window: mainWindow })
+      event.sender.send('show-web-context-menu', {
+        ...params,
+        tabId,
+        menuX: viewBounds.x + params.x,
+        menuY: viewBounds.y + params.y
+      })
     })
 
     view.webContents.on('enter-html-full-screen', () => {

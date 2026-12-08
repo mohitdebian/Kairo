@@ -5,6 +5,16 @@ import { useBrowserStore } from '../../store/useBrowserStore'
 import { Play, Pause, SkipBack, SkipForward, Music2, Volume2, Heart } from 'lucide-react'
 import { cn } from '../../utils/cn'
 
+const isYouTubeUrl = (url?: string): boolean => {
+  if (!url) return false
+  try {
+    const hostname = new URL(url).hostname.toLowerCase()
+    return hostname === 'youtube.com' || hostname === 'www.youtube.com' || hostname === 'music.youtube.com'
+  } catch {
+    return false
+  }
+}
+
 export const MusicPlayer = () => {
   const isSidebarCollapsed = useBrowserStore((state) => state.isSidebarCollapsed)
   const musicTabId = useBrowserStore((state) => state.musicTabId)
@@ -29,7 +39,7 @@ export const MusicPlayer = () => {
     if (!musicTabId) return
     const wv = document.getElementById(`webview-${musicTabId}`) as any
     if (!wv) return
-    const isYoutube = tabUrl?.includes('youtube.com')
+    const isYoutube = isYouTubeUrl(tabUrl)
     const code = isYoutube
       ? `document.querySelector('video')?.paused ? document.querySelector('video')?.play() : document.querySelector('video')?.pause()`
       : `document.querySelector('[data-testid="control-button-playpause"]')?.click()`
@@ -41,7 +51,7 @@ export const MusicPlayer = () => {
     if (!musicTabId) return
     const wv = document.getElementById(`webview-${musicTabId}`) as any
     if (!wv) return
-    const code = tabUrl?.includes('youtube.com')
+    const code = isYouTubeUrl(tabUrl)
       ? `document.querySelector('.next-button')?.click()`
       : `document.querySelector('[data-testid="control-button-skip-forward"]')?.click()`
     wv.executeJavaScript(code)
@@ -52,7 +62,7 @@ export const MusicPlayer = () => {
     if (!musicTabId) return
     const wv = document.getElementById(`webview-${musicTabId}`) as any
     if (!wv) return
-    const code = tabUrl?.includes('youtube.com')
+    const code = isYouTubeUrl(tabUrl)
       ? `document.querySelector('.previous-button')?.click()`
       : `document.querySelector('[data-testid="control-button-skip-back"]')?.click()`
     wv.executeJavaScript(code)
